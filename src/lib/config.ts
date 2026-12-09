@@ -49,6 +49,116 @@ export const API_CONFIG = {
 let fileConfig: ConfigFileStruct;
 let cachedConfig: AdminConfig;
 
+// ===== 远程配置（分钟级热更新）=====
+const REMOTE_CONFIG_URL =
+  process.env.REMOTE_CONFIG_URL ||
+  'https://raw.githubusercontent.com/hafrey1/LunaTV-config/refs/heads/main/jin18.txt';
+const REMOTE_CONFIG_TTL_MS =
+  Math.max(30, Number(process.env.REMOTE_CONFIG_TTL) || 60) * 1000;
+
+let cachedConfigAt = 0;
+let remoteConfigFetchedAt = 0;
+let remoteConfigCache: ConfigFileStruct | null = null;
+
+const B58_ALPHABET =
+  '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+function decodeBase58(input: string): string {
+  let num = BigInt(0);
+  for (const ch of input) {
+    const idx = B58_ALPHABET.indexOf(ch);
+    if (idx < 0) {
+      throw new Error('invalid base58 character');
+    }
+    num = num * BigInt(58) + BigInt(idx);
+  }
+  const bytes: number[] = [];
+  while (num > BigInt(0)) {
+    bytes.unshift(Number(num % BigInt(256)));
+    num = num / BigInt(256);
+  }
+  for (let i = 0; i < input.length && input[i] === '1'; i += 1) {
+    bytes.unshift(0);
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function parseRemoteConfig(text: string): ConfigFileStruct {
+  const trimmed = text.trim();
+  const json = trimmed.startsWith('{') ? trimmed : decodeBase58(trimmed);
+  const parsed = JSON.parse(json) as ConfigFileStruct;
+  if (!parsed || !parsed.api_site || Object.keys(parsed.api_site).length === 0) {
+    throw new Error('config missing api_site');
+  }
+  return parsed;
+}
+
+// 优先读 Cloudflare 边缘缓存，其次回源；任何异常都回退构建期配置，绝不返回空
+async function loadRemoteConfig(): Promise<ConfigFileStruct> {
+  const fallback = runtimeConfig as unknown as ConfigFileStruct;
+  if (!REMOTE_CONFIG_URL) {
+    return fallback;
+  }
+  const now = Date.now();
+  if (remoteConfigCache && now - remoteConfigFetchedAt < REMOTE_CONFIG_TTL_MS) {
+    return remoteConfigCache;
+  }
+  const ttlSeconds = Math.max(30, Math.floor(REMOTE_CONFIG_TTL_MS / 1000));
+  try {
+    const cacheKey = new Request(
+      'https://moon-config.internal/' + encodeURIComponent(REMOTE_CONFIG_URL)
+    );
+    const cacheStorage = (globalThis as any).caches;
+    let text: string | null = null;
+    if (cacheStorage && cacheStorage.default) {
+      try {
+        const hit = await cacheStorage.default.match(cacheKey);
+        if (hit) {
+          text = await hit.text();
+        }
+      } catch {
+        // 忽略边缘缓存读取异常
+      }
+    }
+    if (!text) {
+      const res = await fetch(REMOTE_CONFIG_URL, {
+        headers: { 'User-Agent': 'MoonTV-runtime-config' },
+        cf: { cacheTtl: ttlSeconds, cacheEverything: true },
+      } as any);
+      if (!res.ok) {
+        throw new Error('HTTP ' + res.status);
+      }
+      text = await res.text();
+      if (cacheStorage && cacheStorage.default) {
+        try {
+          await cacheStorage.default.put(
+            cacheKey,
+            new Response(text, {
+              headers: {
+                'content-type': 'text/plain; charset=utf-8',
+                'cache-control': 'max-age=' + ttlSeconds,
+              },
+            })
+          );
+        } catch {
+          // 忽略边缘缓存写入异常
+        }
+      }
+    }
+    const parsed = parseRemoteConfig(text);
+    remoteConfigCache = parsed;
+    remoteConfigFetchedAt = now;
+    return parsed;
+  } catch (e) {
+    console.warn(
+      'remote config unavailable, fallback to bundled config:',
+      (e as Error).message
+    );
+    return fallback;
+  }
+}
+
+
 export function refineConfig(adminConfig: AdminConfig): AdminConfig {
   try {
     fileConfig = JSON.parse(adminConfig.ConfigFile) as ConfigFileStruct;
@@ -156,7 +266,7 @@ async function initConfig() {
     console.log('load dynamic config success');
   } else {
     // 默认使用编译时生成的配置
-    fileConfig = runtimeConfig as unknown as ConfigFileStruct;
+    fileConfig = await loadRemoteConfig();
   }
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
   if (storageType !== 'localstorage') {
@@ -298,7 +408,7 @@ async function initConfig() {
           fileConfig = JSON.parse(raw) as ConfigFileStruct;
         } else {
           // 默认使用编译时生成的配置
-          fileConfig = runtimeConfig as unknown as ConfigFileStruct;
+          fileConfig = await loadRemoteConfig();
         }
         // 数据库中没有配置，创建新的管理员配置
         let allUsers = userNames.map((uname) => ({
@@ -438,7 +548,14 @@ async function initConfig() {
 export async function getConfig(): Promise<AdminConfig> {
   const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
   if (storageType === 'localstorage') {
-    await initConfig();
+    // 分钟级热更新：TTL 到期后清空内存缓存，重新拉取远程配置
+    if (cachedConfig && Date.now() - cachedConfigAt >= REMOTE_CONFIG_TTL_MS) {
+      cachedConfig = undefined as unknown as AdminConfig;
+    }
+    if (!cachedConfig) {
+      cachedConfigAt = Date.now();
+      await initConfig();
+    }
     return cachedConfig;
   }
 
@@ -741,7 +858,7 @@ export async function resetConfig() {
     console.log('load dynamic config success');
   } else {
     // 默认使用编译时生成的配置
-    fileConfig = runtimeConfig as unknown as ConfigFileStruct;
+    fileConfig = await loadRemoteConfig();
   }
 
   const apiSiteEntries = Object.entries(fileConfig.api_site);
