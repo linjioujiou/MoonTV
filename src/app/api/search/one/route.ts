@@ -3,15 +3,25 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthInfoFromCookie } from '@/lib/auth';
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
 import { searchFromApiStream } from '@/lib/downstream';
+import { matchesFullSearchTitle } from '@/lib/search-title';
+import { SearchResult } from '@/lib/types';
 import { yellowWords } from '@/lib/yellow';
 
 export const runtime = 'edge';
 
 // OrionTV 兼容接口（JSON 非流式）
 export async function GET(request: NextRequest) {
-  const authInfo = getAuthInfoFromCookie(request);
-  if (!authInfo || !authInfo.username) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+
+  // 检查是否为本地存储模式
+  const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
+  const isLocalStorage = storageType === 'localstorage';
+
+  let authInfo = null;
+  if (!isLocalStorage) {
+    authInfo = getAuthInfoFromCookie(request);
+    if (!authInfo || !authInfo.username) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    }
   }
 
   const { searchParams } = new URL(request.url);
@@ -36,7 +46,7 @@ export async function GET(request: NextRequest) {
   }
 
   const config = await getConfig();
-  const apiSites = await getAvailableApiSites();
+  const apiSites = await getAvailableApiSites(authInfo?.username);
 
   try {
     const targetSite = apiSites.find((site) => site.key === resourceId);
@@ -51,13 +61,20 @@ export async function GET(request: NextRequest) {
     }
 
     // 聚合搜索（使用流式实现做非流式聚合）
-    const allResults: any[] = [];
-    for await (const batch of searchFromApiStream(targetSite, query!, true, timeout)) {
+    const allResults: SearchResult[] = [];
+    for await (const batch of searchFromApiStream(
+      targetSite,
+      query,
+      true,
+      timeout
+    )) {
       allResults.push(...batch);
     }
 
-    // OrionTV 行为：按标题完全匹配过滤
-    let result = allResults.filter((r) => r.title === query);
+    // Playback-source selection requires the complete title, not just its prefix.
+    let result = allResults.filter((r) =>
+      matchesFullSearchTitle(r.title, query)
+    );
     if (!config.SiteConfig.DisableYellowFilter) {
       result = result.filter((item) => {
         const typeName = item.type_name || '';

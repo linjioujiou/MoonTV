@@ -3,6 +3,7 @@
 import { NextResponse } from 'next/server';
 
 import { getAvailableApiSites, getCacheTime, getConfig } from '@/lib/config';
+import { getRequestOrigin } from '@/lib/request-origin';
 
 export const runtime = 'edge';
 
@@ -15,9 +16,25 @@ export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     let inputPassword = url.searchParams.get('pwd') || url.searchParams.get('password') || '';
-
+    const un = url.searchParams.get('un') || '';
+    
     const adminConfig = await getConfig();
     const storageType = process.env.NEXT_PUBLIC_STORAGE_TYPE || 'localstorage';
+    
+    // 本地存储模式下 un 参数可以为空
+    if (storageType !== 'localstorage' && !un.trim()) {
+      return NextResponse.json({ error: '缺少参数 un' }, { status: 400 });
+    }
+    
+    let username = '';
+    if (un.trim()) {
+      try {
+        username = Buffer.from(un, 'base64').toString('utf8');
+      } catch (e) {
+        return NextResponse.json({ error: '参数 un 非法' }, { status: 400 });
+      }
+    }
+
     // 本地模式下未提供查询参数则自动使用环境变量 PASSWORD
     if (storageType === 'localstorage' && !inputPassword) {
       inputPassword = process.env.PASSWORD || '';
@@ -40,7 +57,7 @@ export async function GET(request: Request) {
     }
 
     const [sites, cacheTime] = await Promise.all([
-      getAvailableApiSites(),
+      getAvailableApiSites(username || undefined),
       getCacheTime(),
     ]);
 
@@ -57,7 +74,7 @@ export async function GET(request: Request) {
     }));
 
     // 插入“豆瓣｜自定义”为第一个站点，指向分类接口
-    const origin = new URL(request.url).origin;
+    const origin = getRequestOrigin(request);
     const doubanCustomSite = {
       key: 'douban_custom',
       api: `${origin}/api/tvbox/categories`,
