@@ -52,7 +52,7 @@ let cachedConfig: AdminConfig;
 // ===== 远程配置（分钟级热更新）=====
 const REMOTE_CONFIG_URL =
   process.env.REMOTE_CONFIG_URL ||
-  'https://raw.githubusercontent.com/hafrey1/LunaTV-config/refs/heads/main/jin18.txt';
+  'https://pz.v88.qzz.io?format=2&source=jin18';
 const REMOTE_CONFIG_TTL_MS =
   Math.max(30, Number(process.env.REMOTE_CONFIG_TTL) || 60) * 1000;
 
